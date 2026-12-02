@@ -47,8 +47,53 @@ import time
 import os
 import json
 import threading
+import queue
 import io
 import base64
+import shutil
+import logging
+import urllib.request
+
+
+# =========================================================
+# LOGGING  (console + sink.log next to gui.py)
+# =========================================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s",
+    datefmt="%H:%M:%S",
+    handlers=[
+        logging.StreamHandler(sys.stdout),
+        logging.FileHandler(
+            os.path.join(
+                os.path.dirname(os.path.abspath(__file__)),
+                "sink.log",
+            ),
+            encoding="utf-8",
+        ),
+    ],
+)
+
+log = logging.getLogger("sink")
+
+
+# =========================================================
+# DPI AWARENESS
+# pyautogui calls SetProcessDPIAware() on import, which makes
+# Qt's own SetProcessDpiAwarenessContext() fail with
+# "Access is denied". Set the per-monitor-v2 mode Qt wants
+# *before* pyautogui loads; Qt then sees it is already set.
+# =========================================================
+
+if os.name == "nt":
+    try:
+        import ctypes
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(
+            ctypes.c_void_p(-4)  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+        )
+    except Exception as _dpi_error:
+        log.debug("DPI awareness not set: %s", _dpi_error)
 
 import numpy as np
 import psutil
@@ -104,8 +149,12 @@ pyautogui.PAUSE = 0.05
 # =========================================================
 
 WAKE_PATTERN = (
-    r"^(?:hey |hi |ok |okay )?"
-    r"(?:sink|sync|think|zinc|zink|sing|sank)\b[,.! ]*(.*)$"
+    # The wake word may be the 1st or 2nd word
+    # ("SINK open chrome", "hey sink, open chrome", "ok sync ...").
+    r"^\W*(?:[\w']+[,.!?]*\s+)?"
+    # SINK and its common Whisper mishearings, incl. "sink's" / "sinks".
+    r"(?:sink|sinc|sync|zinc|zink|think|sing|sank)(?:'?s)?\b"
+    r"[,.!? ]*(.*)$"
 )
 
 
@@ -3430,7 +3479,10 @@ HELP_TEXT = (
     "Click, then the name of a button, like click Send. "
     "Type something. Search something. "
     "What's on my screen. Explain this error. "
-    "Solve what I copied, or say solve what I copied in Notepad. "
+    "Solve what I copied. Solve what I copied in Notepad. "
+    "Solve what I copied and type it, to type into a website. "
+    "Solve what's on my screen. Solve, then say the question. "
+    "Test my keys, to check Groq and Gemini. "
     "Start dictation. "
     "Weather in Bhopal. Air quality in Bhopal. "
     "Can I go outside in Bhopal. Latest news. "
@@ -4062,18 +4114,40 @@ _NET = {"t": 0.0, "ok": False}
 _CLOUD = {"client": None}
 
 
+_NET_TARGETS = (
+    # the real services SINK needs first, over HTTPS (port 443),
+    # then general fallbacks. Campus Wi-Fi often blocks port 53.
+    ("api.groq.com", 443),
+    ("generativelanguage.googleapis.com", 443),
+    ("www.google.com", 443),
+    ("1.1.1.1", 443),
+    ("8.8.8.8", 443),
+    ("1.1.1.1", 53),
+)
+
+
 def internet_ok():
-    # Cached for 20 seconds so voice commands stay fast.
+    # Cached: 20 s when online, only 4 s when offline so SINK
+    # notices quickly when the internet comes back.
     now = time.time()
 
-    if now - _NET["t"] < 20:
+    if now - _NET["t"] < (20 if _NET["ok"] else 4):
         return _NET["ok"]
 
-    try:
-        socket.create_connection(("1.1.1.1", 53), timeout=1.5).close()
-        ok = True
-    except OSError:
-        ok = False
+    ok = False
+
+    for host, port in _NET_TARGETS:
+
+        try:
+            socket.create_connection((host, port), timeout=2.5).close()
+            ok = True
+            print("INTERNET OK via", host, port)
+            break
+        except OSError:
+            continue
+
+    if not ok:
+        print("INTERNET CHECK: every target failed (VPN, proxy or no net)")
 
     _NET["t"] = now
     _NET["ok"] = ok
@@ -4123,7 +4197,7 @@ PROVIDERS = []
 
 def _add_provider(name, key, url, fast, heavy="", extra_tokens=0):
 
-    if key and url and fast:
+    if key and url:
 
         PROVIDERS.append({
             "name": name,
@@ -4133,8 +4207,8 @@ def _add_provider(name, key, url, fast, heavy="", extra_tokens=0):
             "heavy": heavy or fast,
             "extra_tokens": extra_tokens,
             "client": None,
+            "auto": not fast,   # model names found automatically
         })
-
 
 _add_provider(
     "groq",
@@ -4142,7 +4216,9 @@ _add_provider(
     "https://api.groq.com/openai/v1",
     os.environ.get("GROQ_MODEL", ""),
     os.environ.get("GROQ_MODEL_HEAVY", ""),
+    extra_tokens=1000,
 )
+
 
 # Gemini "thinking" models spend part of max_tokens on hidden
 # thinking, so they get extra headroom to still return an answer.
@@ -4152,7 +4228,7 @@ _add_provider(
     "https://generativelanguage.googleapis.com/v1beta/openai/",
     os.environ.get("GEMINI_MODEL", ""),
     os.environ.get("GEMINI_MODEL_HEAVY", ""),
-    extra_tokens=600,
+    extra_tokens=1000,
 )
 
 # Old Nebius settings keep working if they are still in .env.
@@ -4178,16 +4254,106 @@ def online_brain_name():
     )
 
 
-def cloud_chat(messages, max_tokens, temperature, heavy=False):
+_LAST = {"brain": "", "why": ""}
+
+_SKIP_MODEL = (
+    "whisper", "tts", "guard", "embed", "imagen", "veo", "audio",
+    "image", "live", "aqa", "robotics", "computer-use", "orpheus",
+    "playai", "learnlm", "transcribe", "moderation", "banana",
+)
+
+_MODEL_PREFS = {
+    # (fast preferences, heavy preferences) - substrings, best first
+    "groq": (
+        ("llama-3.1-8b", "8b-instant", "gpt-oss-20b", "llama"),
+        ("llama-3.3-70b", "gpt-oss-120b", "70b", "120b", "llama"),
+    ),
+    "gemini": (
+        ("2.5-flash", "flash"),
+        ("2.5-pro", "pro", "2.5-flash", "flash"),
+    ),
+}
+
+
+def _pick_model(name, ids, heavy):
+    """Choose a chat model from the provider's own model list."""
+    ids = [
+        i.split("/", 1)[-1] if i.startswith("models/") else i
+        for i in ids
+    ]
+    ids = [
+        i for i in ids
+        if not any(w in i.lower() for w in _SKIP_MODEL)
+    ]
+
+    # stable models first, then shorter names (2.5-flash before
+    # 2.5-flash-lite-preview-xx)
+    ids.sort(key=lambda i: (
+        any(w in i for w in ("preview", "exp", "latest")),
+        len(i),
+    ))
+
+    prefs = _MODEL_PREFS.get(name, ((), ()))[1 if heavy else 0]
+
+    for pref in prefs:
+        for i in ids:
+            if pref in i.lower():
+                return i
+
+    return ids[0] if ids else ""
+
+
+def _resolve_models(p):
+    """If .env has no model name for this provider, ask the
+    provider which models the key can use and pick sensible ones."""
+
+    if p["fast"] and p["heavy"]:
+        return True
+
+    try:
+
+        tmp = OpenAI(
+            base_url=p["url"],
+            api_key=p["key"],
+            max_retries=0,
+            timeout=15,
+        )
+
+        ids = [m.id for m in tmp.models.list().data]
+
+        p["fast"] = p["fast"] or _pick_model(p["name"], ids, False)
+        p["heavy"] = p["heavy"] or _pick_model(p["name"], ids, True)
+
+        print(
+            "AUTO MODEL:", p["name"],
+            "fast =", p["fast"],
+            "heavy =", p["heavy"],
+        )
+
+        return bool(p["fast"])
+
+    except Exception as error:
+
+        print(p["name"].upper() + " MODEL LIST FAILED:", error)
+        _LAST["why"] = p["name"] + " key or model list failed"
+
+        return False
+
+
+def cloud_chat(messages, max_tokens, temperature, heavy=False, only=None):
 
     """Try the online brains in order. Returns the first good
-    result, or None so the caller can use the local model."""
+    result, or None so the caller can use the local model.
+    only = optional tuple of provider names (screenshots: gemini)."""
 
     order = (
         ("gemini", "groq", "nebius")
         if heavy
         else ("groq", "gemini", "nebius")
     )
+
+    if only:
+        order = tuple(n for n in order if n in only)
 
     for name in order:
 
@@ -4197,42 +4363,132 @@ def cloud_chat(messages, max_tokens, temperature, heavy=False):
                 continue
 
             if time.time() < _PROV_DOWN.get(name, 0):
+                _LAST["why"] = name + " is resting after an error"
                 continue
 
-            model = p["heavy"] if heavy else p["fast"]
+            if not _resolve_models(p):
+                _PROV_DOWN[name] = time.time() + PROVIDER_COOLDOWN
+                continue
 
-            try:
+            models = [p["heavy"] if heavy else p["fast"]]
 
-                if p["client"] is None:
-                    p["client"] = OpenAI(
-                        base_url=p["url"],
-                        api_key=p["key"],
-                        max_retries=0,
-                        timeout=25,
+            # if the big model fails, retry once with the small one
+            if heavy and p["fast"] and p["fast"] != models[0]:
+                models.append(p["fast"])
+
+            for model in models:
+
+                try:
+
+                    if p["client"] is None:
+                        p["client"] = OpenAI(
+                            base_url=p["url"],
+                            api_key=p["key"],
+                            max_retries=0,
+                            timeout=60 if heavy else 25,
+                        )
+
+                    result = p["client"].chat.completions.create(
+                        model=model,
+                        messages=messages,
+                        max_tokens=max_tokens + p["extra_tokens"],
+                        temperature=temperature,
                     )
 
-                result = p["client"].chat.completions.create(
-                    model=model,
-                    messages=messages,
-                    max_tokens=max_tokens + p["extra_tokens"],
-                    temperature=temperature,
-                )
+                    content = result.choices[0].message.content
 
-                content = result.choices[0].message.content
+                    if content and content.strip():
+                        print("AI BACKEND:", name, "/", model)
+                        _LAST["brain"] = name
+                        _LAST["why"] = ""
+                        return result
 
-                if content and content.strip():
-                    print("AI BACKEND:", name, "/", model)
-                    return result
+                    print(name.upper() + ": empty answer.")
+                    _LAST["why"] = name + " gave an empty answer"
 
-                print(name.upper() + ": empty answer, trying next.")
+                except Exception as error:
 
-            except Exception as error:
+                    print(name.upper() + " FAILED (" + model + "):", error)
+                    _LAST["why"] = name + " failed: " + str(error)[:80]
 
-                print(name.upper() + " FAILED:", error)
-
-                _PROV_DOWN[name] = time.time() + PROVIDER_COOLDOWN
+            _PROV_DOWN[name] = time.time() + PROVIDER_COOLDOWN
 
     return None
+
+
+def brain_note():
+    """Short spoken note about which brain answered."""
+
+    names = {"groq": "Groq", "gemini": "Gemini", "nebius": "Nebius"}
+
+    if _LAST["brain"] in names:
+        return " I used " + names[_LAST["brain"]] + "."
+
+    if not PROVIDERS:
+        return (
+            " I used my local model because no Groq or Gemini key "
+            "was found in the dot env file."
+        )
+
+    if not internet_ok():
+        return " I used my local model because the internet is off."
+
+    return (
+        " I used my local model because the online brain did not "
+        "answer. Say test my keys to see why."
+    )
+
+
+def cloud_selftest():
+    """Say 'test my keys' - sends one tiny message to each brain."""
+
+    if not PROVIDERS:
+        return (
+            "I found no Groq or Gemini key. Put GROQ API KEY and "
+            "GEMINI API KEY in the dot env file next to gui dot py."
+        )
+
+    if not internet_ok():
+        return "The internet is off, so I can't reach Groq or Gemini."
+
+    parts = []
+
+    for p in PROVIDERS:
+
+        label = p["name"].capitalize()
+
+        _PROV_DOWN.pop(p["name"], None)
+
+        if not _resolve_models(p):
+            parts.append(label + " key failed.")
+            continue
+
+        try:
+
+            if p["client"] is None:
+                p["client"] = OpenAI(
+                    base_url=p["url"],
+                    api_key=p["key"],
+                    max_retries=0,
+                    timeout=25,
+                )
+
+            r = p["client"].chat.completions.create(
+                model=p["fast"],
+                messages=[{"role": "user", "content": "Say OK"}],
+                max_tokens=20 + p["extra_tokens"],
+                temperature=0,
+            )
+
+            ok = bool((r.choices[0].message.content or "").strip())
+            parts.append(label + (" works." if ok else " answered empty."))
+
+        except Exception as error:
+
+            print("SELFTEST", label, "FAILED:", error)
+            parts.append(label + " failed, see the console.")
+
+    return " ".join(parts)
 
 
 def _http_get(url, params=None, timeout=6):
@@ -4925,6 +5181,16 @@ def skill_command(t, focus_cb=None):
 def online_command(t):
     # Returns a spoken reply, or None if t is not an online command.
 
+    _NET["t"] = 0.0  # always re-check when asked
+
+    # TEST THE KEYS
+    if re.match(
+        r"^(?:test|check)\s+(?:my\s+|the\s+)?"
+        r"(?:keys?|api(?:\s+keys?)?|cloud|online brains?|groq|gemini)$",
+        t,
+    ):
+        return cloud_selftest()
+
     # WHICH BRAIN
     if re.match(
         r"^(?:are you|am i|are we) (?:online|offline|connected)|"
@@ -5395,22 +5661,72 @@ def extra_command(text, focus_cb=None):
     # SOLVE COPIED QUESTIONS -> NOTEPAD
     # ----------------------------------------------------
 
-    if re.match(
-        r"^(?:solve|answer)\s+(?:what i copied|(?:my\s+|the\s+)?clipboard|"
-        r"(?:the\s+|these\s+)?(?:copied\s+)?(?:questions?|text)|it|this)"
-        r"(?:\s+(?:in|on|to|into)\s+notepad)?$",
-        t,
-    ):
-        clip = get_clipboard()
+    m = re.match(r"^(?:solve|answer)\b\s*(.*)$", t)
 
-        if not clip.strip():
-            return (
-                "say",
-                "Your clipboard is empty. Copy the questions first.",
-            )
+    if m:
 
-        kind = "solve_notepad" if "notepad" in t else "solve_page"
-        return (kind, clip[:3000], 1500)
+        rest = m.group(1).strip()
+
+        # where should the solution go?
+        if re.search(r"\blatex\b", rest) and re.search(
+            r"\b(?:type|write|enter|fill|paste)\b", rest
+        ):
+            dest = "latex"
+        elif re.search(r"\b(?:type|write|enter|fill|paste)\b", rest):
+            dest = "type"
+        elif "notepad" in rest:
+            dest = "notepad"
+        else:
+            dest = "page"
+
+        # remove the destination words from the question text
+        body = re.sub(
+            r"\b(?:and|then|in|on|to|into|using|with)?\s*"
+            r"(?:the\s+)?(?:notepad|browser|latex|website|web page)\b",
+            " ",
+            rest,
+        )
+        body = re.sub(
+            r"\b(?:and\s+|then\s+)?(?:type|write|enter|fill|paste)\b"
+            r"(?:\s+(?:it|them|that|the answers?|the solution))?"
+            r"(?:\s+(?:here|down|in|into|on)(?:\s+(?:the\s+)?"
+            r"(?:box|field|website|page|form))?)?",
+            " ",
+            body,
+        )
+        body = re.sub(r"\s+", " ", body).strip(" ,.")
+
+        # 1) from the screen
+        if re.search(
+            r"\b(?:screen|on screen|visible|the page)\b", rest
+        ) or re.match(
+            r"^(?:this|the)\s+(?:question|questions|problem|problems)"
+            r"\s+(?:on|from)\s+(?:my\s+|the\s+)?screen", rest
+        ):
+            return ("solve", dest, "", 2500, True)
+
+        # 2) from the clipboard
+        if re.match(
+            r"^(?:what i copied|(?:my\s+|the\s+)?clipboard|"
+            r"(?:the\s+|these\s+)?(?:copied\s+)?(?:questions?|text)|"
+            r"it|this|that|them|these|(?:the\s+)?copied)$",
+            body,
+        ) or not body:
+
+            clip = get_clipboard()
+
+            if not clip.strip():
+                return (
+                    "say",
+                    "Your clipboard is empty. Copy the questions first, "
+                    "or say solve, then the question.",
+                )
+
+            return ("solve", dest, clip[:6000], 2500, False)
+
+        # 3) the question was spoken: "solve x squared plus 3x = 7"
+        if t.startswith("solve") and len(body.split()) >= 2:
+            return ("solve", dest, body, 2000, False)
 
     # ----------------------------------------------------
     # STUDY HELPER
@@ -5433,7 +5749,8 @@ def extra_command(text, focus_cb=None):
 # LOAD WHISPER
 # =========================================================
 
-print("Loading Whisper model...")
+log.info("WHISPER: loading model...")
+_whisper_t0 = time.monotonic()
 
 try:
 
@@ -5443,8 +5760,9 @@ try:
         compute_type="int8",
     )
 
-    print(
-        "Whisper base model loaded."
+    log.info(
+        "WHISPER: base model loaded in %.1fs",
+        time.monotonic() - _whisper_t0,
     )
 
 except Exception as error:
@@ -5463,6 +5781,77 @@ except Exception as error:
         device="cpu",
         compute_type="int8",
     )
+
+    log.info("WHISPER: tiny model loaded")
+
+
+# =========================================================
+# LM STUDIO HELPERS
+# =========================================================
+
+LM_STUDIO_PORT = 1234
+LM_STUDIO_HOST = f"http://127.0.0.1:{LM_STUDIO_PORT}"
+LM_STUDIO_URL = LM_STUDIO_HOST + "/v1"
+
+LM_STUDIO_START_TIMEOUT = 30     # seconds for 'lms server start'
+LM_STUDIO_HEALTH_RETRIES = 15    # GET /v1/models attempts
+LM_STUDIO_HEALTH_INTERVAL = 2    # seconds between attempts
+LM_STUDIO_HEALTH_TIMEOUT = 3     # seconds per attempt
+LM_STUDIO_CHAT_TIMEOUT = 180     # seconds per chat request
+
+
+def _find_lms():
+    """Path to the lms CLI (PATH first, then LM Studio's default)."""
+    found = shutil.which("lms")
+    if found:
+        return found
+    default = os.path.join(
+        os.path.expanduser("~"), ".lmstudio", "bin",
+        "lms.exe" if os.name == "nt" else "lms",
+    )
+    return default if os.path.isfile(default) else None
+
+
+def _get_json(url, timeout):
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def lm_studio_models(timeout=LM_STUDIO_HEALTH_TIMEOUT):
+    """GET /v1/models. Returns the model list, or None if the
+    server is not answering."""
+    try:
+        return _get_json(LM_STUDIO_URL + "/models", timeout).get("data", [])
+    except Exception as error:
+        log.debug("LM STUDIO: /v1/models failed: %s", error)
+        return None
+
+
+def pick_lm_chat_model(models=None):
+    """Choose a chat-capable model: a loaded LLM/VLM first, then
+    any LLM/VLM (LM Studio loads it on demand). Embedding models
+    are never picked. Returns None if there is none."""
+
+    # LM Studio's own API says which models are loaded and their type.
+    try:
+        native = _get_json(LM_STUDIO_HOST + "/api/v0/models", 3).get("data", [])
+        chat = [m for m in native if m.get("type") in ("llm", "vlm")]
+        loaded = [m for m in chat if m.get("state") == "loaded"]
+        if chat:
+            return (loaded or chat)[0]["id"]
+    except Exception as error:
+        log.debug("LM STUDIO: /api/v0/models unavailable: %s", error)
+
+    # Fallback: plain OpenAI-style list, skip embedding models.
+    if models is None:
+        models = lm_studio_models() or []
+
+    for m in models:
+        mid = m.get("id", "")
+        if mid and "embed" not in mid.lower():
+            return mid
+
+    return None
 
 
 # =========================================================
@@ -5503,6 +5892,7 @@ class Worker(QThread):
 
         # Screen vision / solve-to-Notepad state
         self.screen_b64 = None
+        self.solve_screen = False
         self.solve_mode = False
         self.solve_mode_kind = None
 
@@ -5685,6 +6075,29 @@ class Worker(QThread):
 
                 return None
 
+            if extra[0] == "solve":
+
+                _, dest, stext, stokens, from_screen = extra
+
+                self.ai_text = stext
+                self.ai_tokens = stokens
+                self.solve_mode = dest
+                self.solve_screen = bool(from_screen)
+
+                # Hide SINK so the website / screen is in front.
+                self._focus()
+
+                if from_screen:
+
+                    try:
+                        self.screen_b64 = screen_to_b64()
+                    except Exception as error:
+                        print("SCREENSHOT ERROR:", error)
+                        self.solve_mode = False
+                        return "I couldn't take a screenshot."
+
+                return None
+
             if extra[0] in ("solve_notepad", "solve_page"):
 
                 self.ai_text = extra[1]
@@ -5790,6 +6203,19 @@ class Worker(QThread):
 
     # -----------------------------------------------------
 
+    def write_to_focus(self, text):
+
+        # Paste into whatever window / website box has the cursor.
+        # SINK is already hidden, so the website is in front.
+        time.sleep(0.6)
+
+        if set_clipboard(text):
+            pyautogui.hotkey("ctrl", "v")
+        else:
+            pyautogui.write(text, interval=0.005)
+
+    # -----------------------------------------------------
+
     def write_to_notepad(self, answer):
 
         # Hide SINK, open Notepad, paste the solution + a check note.
@@ -5815,15 +6241,20 @@ class Worker(QThread):
 
         # 1) Online brains (Groq / Gemini), only when online.
         #    Screenshots always stay local (they need a vision model).
-        if not self.screen_b64 and cloud_ready():
+        if cloud_ready() and (
+            not self.screen_b64 or self.solve_screen
+        ):
 
             # Routing: heavy (Gemini first) for solve,
             # fast (Groq first) for everything else.
+            # A screenshot only leaves the PC when you said
+            # "solve what's on my screen" (Gemini sees it).
             result = cloud_chat(
                 messages,
                 self.ai_tokens,
                 temperature,
                 heavy=bool(self.solve_mode),
+                only=("gemini",) if self.screen_b64 else None,
             )
 
             if result is not None:
@@ -5835,35 +6266,65 @@ class Worker(QThread):
         # 2) Local brain: LM Studio (works with no internet).
         if self.model_id is None:
 
-            try:
+            log.info("LM STUDIO: no model id yet, asking the server")
+            self.model_id = pick_lm_chat_model()
 
-                self.model_id = (
-                    self.client
-                    .with_options(
-                        timeout=3,
-                        max_retries=0,
-                    )
-                    .models
-                    .list()
-                    .data[0]
-                    .id
-                )
+            if self.model_id is None:
 
-            except Exception:
+                log.error("LM STUDIO: no chat model available")
 
                 raise RuntimeError(
                     "No AI is available. The internet or cloud model "
-                    "is off and the LM Studio server is not running."
+                    "is off and LM Studio has no chat model ready "
+                    "(is the server running and a model loaded?)."
                 )
 
         print("AI BACKEND: LM Studio (local)")
+        _LAST["brain"] = "local"
 
-        return self.client.chat.completions.create(
-            model=self.model_id,
-            messages=messages,
-            max_tokens=self.ai_tokens,
-            temperature=temperature,
+        log.info(
+            "LM STUDIO: request sent (model=%s, messages=%d, "
+            "max_tokens=%s, image=%s)",
+            self.model_id,
+            len(messages),
+            self.ai_tokens,
+            bool(self.screen_b64),
         )
+
+        t0 = time.monotonic()
+
+        try:
+
+            result = self.client.with_options(
+                timeout=LM_STUDIO_CHAT_TIMEOUT,
+            ).chat.completions.create(
+                model=self.model_id,
+                messages=messages,
+                max_tokens=self.ai_tokens,
+                temperature=temperature,
+            )
+
+        except Exception as error:
+
+            log.error(
+                "LM STUDIO: request failed after %.1fs: %s",
+                time.monotonic() - t0,
+                error,
+            )
+            raise
+
+        content = (
+            result.choices[0].message.content
+            if result.choices else ""
+        ) or ""
+
+        log.info(
+            "LM STUDIO: response received in %.1fs (%d chars)",
+            time.monotonic() - t0,
+            len(content),
+        )
+
+        return result
 
     # -----------------------------------------------------
 
@@ -6009,13 +6470,34 @@ class Worker(QThread):
                         "role": "system",
                         "content": (
                             SOLVE_PROMPT_PAGE
-                            if self.solve_mode == "page"
+                            if self.solve_mode in ("page", "latex")
                             else SOLVE_PROMPT_TEXT
                         ),
                     },
                     {
                         "role": "user",
-                        "content": text,
+                        "content": (
+                            [
+                                {
+                                    "type": "text",
+                                    "text": (
+                                        "Solve every question visible "
+                                        "in this screenshot."
+                                    ),
+                                },
+                                {
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": (
+                                            "data:image/jpeg;base64,"
+                                            + self.screen_b64
+                                        ),
+                                    },
+                                },
+                            ]
+                            if self.screen_b64
+                            else text
+                        ),
                     },
                 ]
 
@@ -6104,7 +6586,20 @@ class Worker(QThread):
                         "Your solution is open in the browser. "
                         "The final answers are at the top. "
                         "Please check it once, I can make mistakes."
+                    ) + brain_note()
+
+                elif self.solve_mode_kind in ("type", "latex"):
+
+                    self.write_to_focus(
+                        answer.strip()
+                        if self.solve_mode_kind == "latex"
+                        else build_notepad_text(answer)
                     )
+
+                    done = (
+                        "I typed the solution where your cursor is. "
+                        "Please check it once, I can make mistakes."
+                    ) + brain_note()
 
                 else:
 
@@ -6116,7 +6611,7 @@ class Worker(QThread):
                         "Solution written in Notepad. "
                         "The final answers are at the top. "
                         "Please check it once, I can make mistakes."
-                    )
+                    ) + brain_note()
 
                 self.reply.emit(done)
                 self.speak(done)
@@ -6140,8 +6635,8 @@ class Worker(QThread):
 
         except Exception as error:
 
-            print(
-                "WORKER ERROR:",
+            log.exception(
+                "WORKER ERROR: %s",
                 error,
             )
 
@@ -6163,12 +6658,102 @@ class ListenLoop(QThread):
     # Emitted once, 3 seconds after the user stops talking.
     quiet = Signal()
 
+    # Force-unpause the mic if a Worker hangs this long.
+    PAUSE_TIMEOUT = 30.0
+
+    # Max utterances waiting for Whisper; oldest is dropped beyond this.
+    MAX_PENDING = 3
+
     def __init__(self):
 
         super().__init__()
 
         self.running = True
-        self.paused = False
+        self._paused = False
+        self._paused_at = 0.0
+
+        # Audio recorded by the mic thread, transcribed by a
+        # separate thread so the mic never goes deaf.
+        self._stt_queue = queue.Queue()
+        self._last_stt_done = 0.0
+
+    # -----------------------------------------------------
+
+    @property
+    def paused(self):
+
+        return self._paused
+
+    @paused.setter
+    def paused(self, value):
+
+        value = bool(value)
+
+        if value == self._paused:
+            return
+
+        self._paused = value
+
+        if value:
+            self._paused_at = time.monotonic()
+            log.info("LISTENER: mic paused")
+        else:
+            log.info("LISTENER: mic unpaused")
+
+    # -----------------------------------------------------
+
+    def _enqueue_audio(self, audio):
+
+        # Don't let a backlog build up if Whisper is slower
+        # than real time: drop the oldest pending utterance.
+        while self._stt_queue.qsize() >= self.MAX_PENDING:
+
+            try:
+                self._stt_queue.get_nowait()
+            except queue.Empty:
+                break
+
+            self._stt_queue.task_done()
+
+            log.warning(
+                "WHISPER: backlog full, dropped oldest utterance"
+            )
+
+        self._stt_queue.put(audio)
+
+    # -----------------------------------------------------
+
+    def _stt_loop(self):
+
+        while True:
+
+            audio = self._stt_queue.get()
+
+            try:
+
+                if audio is None:
+                    return
+
+                # A Worker is running; it would ignore this
+                # command anyway, and it may be using Whisper.
+                if self.paused:
+                    log.info(
+                        "WHISPER: dropped utterance (mic paused)"
+                    )
+                    continue
+
+                self.transcribe(audio)
+
+            except Exception:
+
+                log.exception(
+                    "WHISPER: transcription failed"
+                )
+
+            finally:
+
+                self._last_stt_done = time.monotonic()
+                self._stt_queue.task_done()
 
     # -----------------------------------------------------
 
@@ -6201,10 +6786,11 @@ class ListenLoop(QThread):
         ).strip()
 
         if not text:
+            log.info("WHISPER: no speech recognised in %.1fs of audio", len(audio) / 16000)
             return
 
-        print(
-            "HEARD:",
+        log.info(
+            "WHISPER: heard %r",
             text,
         )
 
@@ -6280,6 +6866,14 @@ class ListenLoop(QThread):
 
     def run(self):
 
+        stt_thread = threading.Thread(
+            target=self._stt_loop,
+            name="sink-whisper",
+            daemon=True,
+        )
+
+        stt_thread.start()
+
         try:
 
             sr = 16000
@@ -6351,6 +6945,21 @@ class ListenLoop(QThread):
                         prev = None
                         armed = False
 
+                        # Safety net: a hung Worker must not
+                        # leave SINK deaf forever.
+                        if (
+                            time.monotonic() - self._paused_at
+                            >= self.PAUSE_TIMEOUT
+                        ):
+
+                            log.warning(
+                                "LISTENER: paused for over %.0fs "
+                                "(Worker hung?), force-unpausing",
+                                self.PAUSE_TIMEOUT,
+                            )
+
+                            self.paused = False
+
                         continue
 
                     level = float(
@@ -6412,7 +7021,9 @@ class ListenLoop(QThread):
                             > sr * 0.5
                         ):
 
-                            self.transcribe(
+                            # Hand off to the Whisper thread so
+                            # the mic keeps recording.
+                            self._enqueue_audio(
                                 audio
                             )
 
@@ -6420,12 +7031,17 @@ class ListenLoop(QThread):
                         armed = True
 
                     # 3 seconds after the user stopped talking
+                    # (and Whisper has finished with it)
                     if (
                         armed
                         and not talking
+                        and self._stt_queue.unfinished_tasks == 0
                         and (
                             time.monotonic()
-                            - last_speech_end
+                            - max(
+                                last_speech_end,
+                                self._last_stt_done,
+                            )
                             >= 3.0
                         )
                     ):
@@ -6441,6 +7057,11 @@ class ListenLoop(QThread):
             self.error.emit(
                 str(error)
             )
+
+        finally:
+
+            # Stop the Whisper thread
+            self._stt_queue.put(None)
 
 
 # =========================================================
@@ -6568,6 +7189,8 @@ class SinkWindow(QWidget):
         )
 
         self.model_id = None
+
+        self.lm_starter = None
 
         # ---------------------------------------------
         # STYLE
@@ -6901,9 +7524,55 @@ class SinkWindow(QWidget):
             )
         )
 
+    # -----------------------------------------------------
+    # LM STUDIO (background start + health check)
+    # -----------------------------------------------------
+
+    def check_lm_studio(self):
+
+        if (
+            self.lm_starter is not None
+            and self.lm_starter.isRunning()
+        ):
+            return
+
+        self.lm_starter = LMStudioStarter()
+        self.lm_starter.progress.connect(self.on_lm_progress)
+        self.lm_starter.ready.connect(self.on_lm_ready)
+        self.lm_starter.failed.connect(self.on_lm_failed)
+        self.lm_starter.start()
+
+    def on_lm_progress(self, text):
+
+        self.response.setText(text)
+
+    def on_lm_ready(self, model_id):
+
+        self.model_id = model_id
+        log.info("LM STUDIO: SINK will use local model %s", model_id)
+        self.response.setText(
+            f"Local AI ready ({model_id})."
+        )
+
+    def on_lm_failed(self, message):
+
+        self.model_id = None
+
+        # Config check only: cloud_ready() does a network test,
+        # which must not run on the GUI thread.
+        if USE_NEBIUS and PROVIDERS:
+            message += (
+                "\n\nOnline brains are configured, so SINK can "
+                "still answer while you are connected."
+            )
+
+        self.show_error(
+            "LM Studio is not available.\n" + message
+        )
+
     def wake_sink(self):
 
-        ensure_lm_studio()
+        self.check_lm_studio()
 
         self.create_chibi()
 
@@ -7306,6 +7975,14 @@ class SinkWindow(QWidget):
     # -----------------------------------------------------
 
     def after_worker(self):
+
+        # Keep the model the worker found, so the next request
+        # doesn't have to look it up again.
+        if (
+            self.worker is not None
+            and self.worker.model_id
+        ):
+            self.model_id = self.worker.model_id
 
         # 3 seconds after SINK finishes -> heart eyes
         self.quiet_timer.start(
@@ -7820,50 +8497,132 @@ class SinkWindow(QWidget):
 # SHORTCUT SERVER + TRAY
 # =========================================================
 
-LM_STUDIO_PORT = 1234
+class LMStudioStarter(QThread):
 
+    """Starts LM Studio's server (if needed), waits until
+    GET /v1/models answers, and picks a chat model.
+    Runs off the GUI thread; reports back through signals."""
 
-def ensure_lm_studio():
+    progress = Signal(str)
+    ready = Signal(str)     # chat model id
+    failed = Signal(str)    # user-facing error message
 
-    """Start LM Studio's local server if it is not running.
-    Runs in a background thread, so SINK never waits for it."""
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("LMStudioStarter")
 
-    def _run():
+    # -----------------------------------------------------
+
+    def _start_server(self):
+
+        lms = _find_lms()
+
+        if lms is None:
+            raise RuntimeError(
+                "The 'lms' command was not found. Open LM Studio, "
+                "or run 'lms bootstrap' once, then restart SINK."
+            )
+
+        log.info("LM STUDIO: start requested (%s server start)", lms)
+        self.progress.emit("Starting LM Studio server...")
 
         try:
-            with socket.create_connection(
-                ("127.0.0.1", LM_STUDIO_PORT),
-                timeout=0.5,
-            ):
-                print("LM STUDIO: already running")
-                return
-        except OSError:
-            pass
-
-        try:
-            subprocess.Popen(
-                ["lms", "server", "start"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+            proc = subprocess.run(
+                [lms, "server", "start", "--port", str(LM_STUDIO_PORT)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=LM_STUDIO_START_TIMEOUT,
                 creationflags=(
                     0x08000000 if os.name == "nt" else 0
                 ),
             )
-            print("LM STUDIO: start requested")
+        except subprocess.TimeoutExpired:
+            # The server may still come up; the health check decides.
+            log.warning(
+                "LM STUDIO: 'lms server start' did not return within %ss",
+                LM_STUDIO_START_TIMEOUT,
+            )
+            return
 
-        except FileNotFoundError:
-            print(
-                "LM STUDIO: the 'lms' command was not found. "
-                "Start the LM Studio server by hand."
+        output = (proc.stdout + proc.stderr).strip()
+
+        log.info(
+            "LM STUDIO: 'lms server start' exited with code %s: %s",
+            proc.returncode,
+            output or "(no output)",
+        )
+
+    # -----------------------------------------------------
+
+    def run(self):
+
+        try:
+
+            log.info(
+                "LM STUDIO: checking server at %s", LM_STUDIO_URL
             )
 
-        except Exception as error:
-            print("LM STUDIO START ERROR:", error)
+            if lm_studio_models(timeout=1.5) is not None:
+                log.info("LM STUDIO: server already running")
+            else:
+                self._start_server()
 
-    threading.Thread(
-        target=_run,
-        daemon=True,
-    ).start()
+            # Health check: GET /v1/models with retry + timeout.
+            models = None
+
+            for attempt in range(1, LM_STUDIO_HEALTH_RETRIES + 1):
+
+                models = lm_studio_models(
+                    timeout=LM_STUDIO_HEALTH_TIMEOUT
+                )
+
+                if models is not None:
+                    break
+
+                log.info(
+                    "LM STUDIO: health check %d/%d failed, retrying in %ss",
+                    attempt,
+                    LM_STUDIO_HEALTH_RETRIES,
+                    LM_STUDIO_HEALTH_INTERVAL,
+                )
+                self.progress.emit(
+                    f"Waiting for LM Studio ({attempt}/"
+                    f"{LM_STUDIO_HEALTH_RETRIES})..."
+                )
+                time.sleep(LM_STUDIO_HEALTH_INTERVAL)
+
+            if models is None:
+                raise RuntimeError(
+                    "LM Studio server did not answer on "
+                    f"{LM_STUDIO_URL}/models after "
+                    f"{LM_STUDIO_HEALTH_RETRIES} tries. "
+                    "Open LM Studio and start the server "
+                    "(Developer tab), then try again."
+                )
+
+            log.info(
+                "LM STUDIO: server ready, models listed: %s",
+                ", ".join(m.get("id", "?") for m in models) or "(none)",
+            )
+
+            model_id = pick_lm_chat_model(models)
+
+            if model_id is None:
+                raise RuntimeError(
+                    "LM Studio is running but has no chat model. "
+                    "Download or load a model in LM Studio "
+                    "(embedding models cannot chat)."
+                )
+
+            log.info("LM STUDIO: model selected: %s", model_id)
+            self.ready.emit(model_id)
+
+        except Exception as error:
+
+            log.error("LM STUDIO: startup failed: %s", error)
+            self.failed.emit(str(error))
 
 
 class ShortcutBridge(QObject):
@@ -7967,9 +8726,11 @@ if __name__ == "__main__":
     except Exception:
         pass
 
-    ensure_lm_studio()
+    log.info("SINK: starting")
 
     window = SinkWindow()
+
+    window.check_lm_studio()
 
     bridge = ShortcutBridge()
     bridge.toggle.connect(window.hotkey_toggle)
